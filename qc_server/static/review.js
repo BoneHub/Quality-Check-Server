@@ -401,6 +401,7 @@ async function createViewers() {
   nv2d = new NiiVue({
     ...common,
     sliceType: PLANES[prefs.plane] ?? SLICE_TYPE.MULTIPLANAR,
+    sliceAlignment: "image",
     showRender: SHOW_RENDER.NEVER,
     // The patient's right on the screen's left, as in 3D Slicer and on a radiology workstation.
     isRadiological: true,
