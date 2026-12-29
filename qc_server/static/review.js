@@ -20,7 +20,9 @@
 // Two NiiVue canvases. The 3D view shows each segment as a smooth surface, built here from its
 // voxels; the slice view shows the image with the labels over it.
 
-import { DRAG_MODE, Niivue, NVImage, NVMesh, SHOW_RENDER, SLICE_TYPE } from "./vendor/niivue-0.69.0.min.js";
+import {
+  createMesh, createNiftiHeader, nii2volume, NiiVue, SHOW_RENDER, SLICE_TYPE,
+} from "./vendor/niivue-1.0.0-rc.368.min.js";
 
 const KEY_STORAGE = "bonehub_qc_review_key";
 const PREFS_STORAGE = "bonehub_qc_review_prefs";
@@ -54,7 +56,6 @@ const INITIAL_ELEVATION = 15;
 const ZOOM_3D = [0.5, 10];
 const ZOOM_3D_DRAG = 100;
 
-const NIFTI_INTENT_LABEL = 1002;
 const NIFTI_TYPE_FLOAT32 = 16;
 
 // The most voxels the slice view is given. NiiVue keeps several full-size textures per volume,
@@ -87,10 +88,8 @@ const state = {
   labels: new Map(), // label name -> what the quality check has made of it (the handout's labels)
   verdicts: new Map(), // label name -> "accept" or "reject", the reviewer's verdict
   missing: new Set(), // bones reported missing that the scan does not list
-  // image and seg2d are on the slice view. segRef is the slice view's mask untouched by
-  // hiding; it is on no canvas and answers "which label is here".
-  volumes: { image: null, segRef: null, seg2d: null },
-  surfaces: new Map(), // segment number -> its surface on the 3D view (an NVMesh)
+  volumes: { image: null, seg2d: null },
+  surfaces: new Map(), // segment number -> mesh index
   sliceFactors: [1, 1, 1], // every n-th voxel of the scan the slice view shows, per axis
   sliceSpacing: null, // [original mm, shown mm] per axis, when the slice view is reduced
   loaded: false, // the scan's views were built, so what is ticked was seen
@@ -387,53 +386,41 @@ async function createViewers() {
   if (nv3d) return;
   const common = {
     logLevel: "error", // NiiVue warns about each Slicer key in a .seg.nrrd header it does not use
-    dragAndDropEnabled: false,
-    loadingText: "",
-    showLegend: false,
-    isColorbar: false,
+    isDragDropEnabled: false,
+    isLegendVisible: false,
+    isColorbarVisible: false,
     crosshairColor: [1, 0.78, 0.2, 1],
   };
-  nv3d = new Niivue({
+  nv3d = new NiiVue({
     ...common,
-    show3Dcrosshair: true,
-    isOrientCube: true,
-    backColor: [0.04, 0.045, 0.05, 1],
-    // A left drag rotates, as NiiVue does it; the right and middle buttons are the page's own
-    // (see wire3DView), so NiiVue leaves them alone.
-    dragMode: DRAG_MODE.none,
-    mouseEventConfig: { centerButton: DRAG_MODE.none },
+    sliceType: SLICE_TYPE.RENDER,
+    is3DCrosshairVisible: true,
+    isOrientCubeVisible: true,
+    backgroundColor: [0.04, 0.045, 0.05, 1],
   });
-  nv2d = new Niivue({
+  nv2d = new NiiVue({
     ...common,
-    multiplanarShowRender: SHOW_RENDER.NEVER,
+    sliceType: PLANES[prefs.plane] ?? SLICE_TYPE.MULTIPLANAR,
+    sliceAlignment: "image",
+    showRender: SHOW_RENDER.NEVER,
     // The patient's right on the screen's left, as in 3D Slicer and on a radiology workstation.
-    isRadiologicalConvention: true,
-    backColor: [0, 0, 0, 1],
-    // A left drag moves the crosshair, a right drag zooms about it, a middle drag pans. Panning
-    // is set for the middle button alone: as the dragMode, it would turn the wheel into a zoom.
-    dragMode: DRAG_MODE.slicer3D,
-    mouseEventConfig: { centerButton: DRAG_MODE.pan },
+    isRadiological: true,
+    backgroundColor: [0, 0, 0, 1],
+    volumeIsNearestInterpolation: true,
   });
   await nv3d.attachToCanvas($("view3d"));
   await nv2d.attachToCanvas($("view2d"));
-  wire3DView();
-  nv3d.setSliceType(SLICE_TYPE.RENDER);
-  nv2d.setSliceType(PLANES[prefs.plane] ?? SLICE_TYPE.MULTIPLANAR);
-  // Voxels drawn as voxels: a mask's edge is what is being judged, so it must not be blurred.
-  nv2d.setInterpolation(true);
-  nv3d.onLocationChange = showLocation;
-  nv2d.onLocationChange = showLocation;
+  wirePanZoom($("view3d"), nv3d);
+  wirePanZoom($("view2d"), nv2d);
+  nv2d.addEventListener("locationChange", (event) => showLocation(event.detail));
 }
 
-function clearViewers() {
-  for (const nv of [nv3d, nv2d]) {
-    if (!nv) continue;
-    nv.broadcastTo([], {});
-    for (let i = nv.volumes.length - 1; i >= 0; i--) nv.removeVolumeByIndex(i);
-    for (const mesh of [...nv.meshes]) nv.removeMesh(mesh);
-    nv.drawScene();
-  }
-  state.volumes = { image: null, segRef: null, seg2d: null };
+async function clearViewers() {
+  nv3d.broadcastTo();
+  nv2d.broadcastTo();
+  await nv3d.removeAllMeshes();
+  await nv2d.removeAllVolumes();
+  state.volumes = { image: null, seg2d: null };
   state.surfaces = new Map();
   state.sliceFactors = [1, 1, 1];
   state.sliceSpacing = null;
@@ -472,22 +459,20 @@ function topSegmentNumber() {
   return Math.max(0, ...state.segments.map((segment) => segment.number));
 }
 
-// NiiVue's label lookup table: segment number -> colour, and alpha 0 for what is hidden. It must
-// start at 0, the background: for a label map of 8- or 16-bit numbers, which a .seg.nrrd is,
-// NiiVue's shader takes the table's n-th entry for a voxel of number n, whatever the lowest
-// number in the table. Entries below 0 would shift every label onto its neighbour's colour.
+// A hidden label needs black as well as zero alpha when the mask is the background volume.
 function labelColormap() {
   const cm = { R: [0], G: [0], B: [0], A: [0], I: [0], labels: [""] };
   for (const segment of state.segments) {
-    const [red, green, blue] = displayColor(segment);
+    const shown = segmentShown(segment);
+    const [red, green, blue] = shown ? displayColor(segment) : [0, 0, 0];
     cm.R.push(red);
     cm.G.push(green);
     cm.B.push(blue);
-    cm.A.push(segmentShown(segment) ? 255 : 0);
+    cm.A.push(shown ? 255 : 0);
     cm.I.push(segment.number);
     cm.labels.push(segment.label);
   }
-  return cm;
+  return nv2d.addColormap("BoneHub", cm);
 }
 
 async function buildViews(key, imageBuffer, segBuffer) {
@@ -495,30 +480,23 @@ async function buildViews(key, imageBuffer, segBuffer) {
   // The image and the mask share one voxel grid, so whichever arrives first sets the reduction.
   let sliceFactors = null;
   if (imageBuffer) {
-    let image = await NVImage.loadFromUrl({ url: imageBuffer, name: `${key}.nii.gz`, colormap: "gray" });
+    const image = await nv2d.prepareVolume({ url: new File([imageBuffer], `${key}.nii.gz`), colormap: "gray" });
     sliceFactors = subsampleFactors(image, MAX_SLICE_VOXELS);
-    image = await resampled(image, sliceFactors, `${key}_image`, "gray");
-    state.volumes.image = image;
-    nv2d.addVolume(image);
-    applyWindow();
+    state.volumes.image = await nv2d.addVolume(resampled(image, sliceFactors, `${key}_image`));
+    await applyWindow();
   }
   if (segBuffer && state.segments.length) {
-    const mask = await NVImage.loadFromUrl({ url: segBuffer, name: `${key}.seg.nrrd`, colormap: "gray" });
+    const mask = await nv2d.prepareVolume({ url: new File([segBuffer], `${key}.seg.nrrd`) });
     sliceFactors = sliceFactors || subsampleFactors(mask, MAX_SLICE_VOXELS);
-    const segRef = await resampled(mask, sliceFactors, `${key}_labels`);
-    // The slice view hides labels by editing its copy, so it needs one of its own.
-    const seg2d = await resampled(segRef, [1, 1, 1], `${key}_labels`, "gray", true);
+    const seg2d = resampled(mask, sliceFactors, `${key}_labels`);
     seg2d.opacity = hasImage ? prefs.opacity / 100 : 1;
-    // NiiVue draws label outlines only for a volume marked as a label map, which a .seg.nrrd is not.
-    seg2d.hdr.intent_code = NIFTI_INTENT_LABEL;
-    seg2d.setColormapLabel(labelColormap());
-    state.volumes.segRef = segRef;
-    state.volumes.seg2d = seg2d;
-    nv2d.addVolume(seg2d);
+    seg2d.atlasOutline = prefs.outline && hasImage ? 1 : 0;
+    seg2d.colormap = labelColormap();
+    state.volumes.seg2d = await nv2d.addVolume(seg2d);
     await buildSurfaces(key, mask);
   }
   state.sliceFactors = sliceFactors || [1, 1, 1];
-  const shown = state.volumes.image || state.volumes.segRef;
+  const shown = state.volumes.image || state.volumes.seg2d;
   if (shown && state.sliceFactors.some((f) => f > 1)) {
     const spacing = [1, 2, 3].map((d) => Math.abs(shown.hdr.pixDims[d]));
     state.sliceSpacing = spacing.map((mm, axis) => [mm / state.sliceFactors[axis], mm]);
@@ -531,11 +509,7 @@ async function buildViews(key, imageBuffer, segBuffer) {
       ),
     );
   }
-  // Without labels the 3D canvas stays empty. The image is not rendered in 3D instead: the
-  // window that suits the slices would render a CT as a solid block of soft tissue.
-  nv2d.opts.atlasOutline = prefs.outline && hasImage ? 1 : 0;
-  if (state.volumes.seg2d) refreshSliceLabels();
-  // Clicking in either view moves the crosshair in both.
+  // The slice window would render a CT as a solid block, so only surfaces go on the 3D canvas.
   if (state.surfaces.size && nv2d.volumes.length) {
     nv3d.broadcastTo(nv2d, { crosshair: true });
     nv2d.broadcastTo(nv3d, { crosshair: true });
@@ -549,13 +523,8 @@ function applyWindow() {
   const image = state.volumes.image;
   if (!image) return;
   const preset = isCT() ? $("windowPreset").value : "auto";
-  if (preset === "auto") {
-    image.cal_min = image.robust_min;
-    image.cal_max = image.robust_max;
-  } else {
-    [image.cal_min, image.cal_max] = WINDOWS[preset];
-  }
-  nv2d.updateGLVolume();
+  const [calMin, calMax] = preset === "auto" ? [image.robustMin, image.robustMax] : WINDOWS[preset];
+  return nv2d.setVolume(0, { calMin, calMax });
 }
 
 // ---------------------------------------------------------- large volumes
@@ -588,12 +557,10 @@ function subsampleFactors(volume, budget) {
   return factors;
 }
 
-// The volume with every n-th voxel along each axis, as a new NVImage on the matching grid;
-// the volume itself when there is nothing to leave out, unless `copy` asks for a copy. The
-// voxels keep what the original shows: an intensity scaling in the header is applied to them.
-async function resampled(volume, factors, name, colormap = "gray", copy = false) {
+// Every n-th voxel on the matching grid, with the header's intensity scaling applied.
+function resampled(volume, factors, name) {
   const [fx, fy, fz] = factors;
-  if (fx === 1 && fy === 1 && fz === 1 && !copy) return volume;
+  if (fx === 1 && fy === 1 && fz === 1) return volume;
   const hdr = volume.hdr;
   const [nx, ny] = [hdr.dims[1], hdr.dims[2]];
   const [mx, my, mz] = [Math.ceil(nx / fx), Math.ceil(ny / fy), Math.ceil(hdr.dims[3] / fz)];
@@ -617,14 +584,13 @@ async function resampled(volume, factors, name, colormap = "gray", copy = false)
   const a = hdr.affine;
   const affine = [0, 1, 2].flatMap((r) => [a[r][0] * fx, a[r][1] * fy, a[r][2] * fz, a[r][3]]).concat([0, 0, 0, 1]);
   const spacing = [1, 2, 3].map((d, axis) => Math.abs(hdr.pixDims[d]) * factors[axis]);
-  const bytes = NVImage.createNiftiArray(
+  const header = createNiftiHeader(
     [mx, my, mz],
     spacing,
     affine,
     scaled ? NIFTI_TYPE_FLOAT32 : hdr.datatypeCode,
-    voxels,
   );
-  return NVImage.loadFromUrl({ url: bytes.buffer, name: `${name}.nii`, colormap });
+  return nii2volume(header, voxels, name);
 }
 
 // ------------------------------------------------------------- 3D surfaces
@@ -641,7 +607,7 @@ async function buildSurfaces(key, mask) {
   let boxes = segmentBoxes(mask, top);
   const factors = surfaceFactors(mask, boxes);
   if (factors.some((f) => f > 1)) {
-    source = await resampled(mask, factors, `${key}_surfaces`);
+    source = resampled(mask, factors, `${key}_surfaces`);
     boxes = segmentBoxes(source, top);
   }
   let painted = performance.now();
@@ -654,21 +620,25 @@ async function buildSurfaces(key, mask) {
     const box = boxes.subarray(6 * segment.number, 6 * segment.number + 6);
     const surface = segmentSurface(source, segment.number, box);
     if (!surface) continue;
-    const color = new Uint8Array([...displayColor(segment), 255]);
-    const mesh = new NVMesh(surface.positions, surface.triangles, segment.label, color, 1, segmentShown(segment), nv3d.gl);
-    nv3d.addMesh(mesh);
-    state.surfaces.set(segment.number, mesh);
+    const [r, g, b] = displayColor(segment);
+    const colors = new Uint32Array(surface.positions.length / 3).fill(0xff000000 | (b << 16) | (g << 8) | r);
+    const mesh = createMesh(surface.positions, surface.triangles, colors, {
+      name: segment.label, color: [r / 255, g / 255, b / 255, 1], visible: segmentShown(segment),
+    });
+    await nv3d.addMesh(mesh);
+    state.surfaces.set(segment.number, nv3d.meshes.length - 1);
   }
 }
 
 // Shows the surfaces of the segments shown, in their colours.
 function updateSurfaces() {
   for (const segment of state.segments) {
-    const mesh = state.surfaces.get(segment.number);
-    if (!mesh) continue;
+    const index = state.surfaces.get(segment.number);
+    if (index === undefined) continue;
+    const mesh = nv3d.meshes[index];
     mesh.visible = segmentShown(segment);
-    const color = [...displayColor(segment), 255];
-    if (color.some((c, i) => c !== mesh.rgba255[i])) mesh.setProperty("rgba255", new Uint8Array(color), nv3d.gl);
+    const color = [...displayColor(segment).map((c) => c / 255), 1];
+    if (color.some((c, i) => c !== mesh.color[i])) nv3d.setMesh(index, { color });
   }
   nv3d.drawScene();
 }
@@ -962,87 +932,61 @@ function segmentSurface(volume, number, box) {
   return { positions: pos, triangles };
 }
 
-// ---------------------------------------------------------- 3D pan and zoom
-// NiiVue zooms the 3D view with the wheel, no further than 2×, and cannot pan it; the page does
-// both itself. Panning moves the view's centre, which the view also turns about, as in 3D
-// Slicer. It goes into NiiVue's `position` -- internal, but the version is pinned -- which
-// shifts the scene once it is turned, in millimetres: x to the screen's left, y up, z towards
-// the eye.
-
-// The point at the 3D view's centre, in millimetres from the middle of the scene.
-let centre3D = [0, 0, 0];
-
-// Half the 3D view's shorter side in millimetres, as NiiVue sets its projection.
-function viewRadius3D() {
-  return (0.8 * nv3d.furthestFromPivot) / nv3d.scene.volScaleMultiplier;
-}
-
-// How NiiVue turns the scene for the 3D view, as the rows of a matrix: by the azimuth about the
-// z axis, then by the elevation about the x axis.
-function rotation3D() {
-  const a = ((nv3d.scene.renderAzimuth - 180) * Math.PI) / 180;
-  const e = ((270 - nv3d.scene.renderElevation) * Math.PI) / 180;
-  const [ca, sa, ce, se] = [Math.cos(a), Math.sin(a), Math.cos(e), Math.sin(e)];
-  return [
-    [ca, -sa, 0],
-    [ce * sa, ce * ca, -se],
-    [se * sa, se * ca, ce],
-  ];
-}
-
-// Shifts the turned scene so that centre3D is in the middle of the view. NiiVue draws what lies
-// 0.01 to 8 view radii in front of the eye and puts the scene 1.8 in, so that zoomed in, the
-// near side of what is looked at would be cut off: it is moved back to 4, the middle.
-function centreScene3D() {
-  const [x, y, z] = rotation3D().map((row) => -(row[0] * centre3D[0] + row[1] * centre3D[1] + row[2] * centre3D[2]));
-  nv3d.position = [x, y, z - 2.2 * viewRadius3D()];
-}
-
-// Pans the 3D view to `centre`, zooms it to `scale`, and draws it.
-function place3D(centre, scale) {
-  centre3D = centre;
-  nv3d.scene.volScaleMultiplier = Math.min(ZOOM_3D[1], Math.max(ZOOM_3D[0], scale));
-  centreScene3D();
-  nv3d.drawScene();
-}
-
-// A middle drag pans the 3D view and a right drag zooms it, dragging down to zoom in as on the
-// slices. The wheel zooms it in NiiVue's steps, but as far as a drag does: it is taken before
-// it reaches NiiVue.
-function wire3DView() {
-  const canvas = $("view3d");
-  // NiiVue calls this as the view turns, before it draws.
-  nv3d.onAzimuthElevationChange = centreScene3D;
+// Take middle and right drags before NiiVue handles them. Leave left drags and slice scrolling to it.
+function wirePanZoom(canvas, nv) {
+  const render = nv === nv3d;
+  const zoom3D = (scale) => {
+    nv.scaleMultiplier = Math.min(ZOOM_3D[1], Math.max(ZOOM_3D[0], scale));
+  };
   let drag = null;
   canvas.addEventListener("pointerdown", (event) => {
-    const bit = { 1: 4, 2: 2 }[event.button]; // the button's bit in event.buttons
-    if (!bit || drag || !hasScene(nv3d)) return;
+    const bit = { 1: 4, 2: 2 }[event.button];
+    if (!bit || drag || !hasScene(nv)) return;
+    event.stopImmediatePropagation();
+    event.preventDefault();
     canvas.setPointerCapture(event.pointerId);
     drag = {
       pointer: event.pointerId,
       bit,
-      x: event.clientX,
+      start: nv.clientToCanvas(event.clientX, event.clientY),
       y: event.clientY,
-      centre: centre3D,
-      scale: nv3d.scene.volScaleMultiplier,
+      scale: nv.scaleMultiplier,
+      pan: render ? nv.renderPivotMM : nv.pan2Dxyzmm,
     };
-  });
+  }, true);
   canvas.addEventListener("pointermove", (event) => {
     if (!drag || event.pointerId !== drag.pointer) return;
     if (!(event.buttons & drag.bit)) {
-      drag = null; // let go while another button is held
+      drag = null;
       return;
     }
-    const dx = event.clientX - drag.x;
-    const dy = event.clientY - drag.y;
     if (drag.bit === 2) {
-      place3D(drag.centre, drag.scale * 2 ** (dy / ZOOM_3D_DRAG));
+      const dy = event.clientY - drag.y;
+      if (render) {
+        zoom3D(drag.scale * 2 ** (dy / ZOOM_3D_DRAG));
+      } else {
+        // rc.368's slicer3D drag shifts the crosshair on scans far from the world origin.
+        const { extentsMin, extentsMax } = nv.volumes[0];
+        const zoom = Math.min(10, Math.max(0.1, drag.pan[3] + dy / 100));
+        const pan = nv.getCrosshairPos().map((mm, i) => {
+          const offset = mm - (extentsMin[i] + extentsMax[i]) / 2;
+          return ((offset + drag.pan[i]) * drag.pan[3]) / zoom - offset;
+        });
+        nv.pan2Dxyzmm = [...pan, zoom];
+      }
+      return;
+    }
+    const end = nv.clientToCanvas(event.clientX, event.clientY);
+    if (nv.hitTest(...drag.start)?.tileIndex !== nv.hitTest(...end)?.tileIndex) return;
+    if (render) {
+      // Move the rotation pivot with the pan so a zoom stays centred.
+      const a = nv.pickRay(...drag.start)?.origin;
+      const b = nv.pickRay(...end)?.origin;
+      if (a && b) nv.renderPivotMM = drag.pan.map((p, i) => p + a[i] - b[i]);
     } else {
-      // The centre moves against the drag. The screen's right and down are the turned scene's
-      // -x and -y, and back in the scene's own axes through the rotation's transpose.
-      const mm = (2 * viewRadius3D()) / Math.min(canvas.clientWidth, canvas.clientHeight);
-      const r = rotation3D();
-      place3D(drag.centre.map((c, i) => c + (r[0][i] * dx + r[1][i] * dy) * mm), drag.scale);
+      const a = nv.canvasToMM(...drag.start);
+      const b = nv.canvasToMM(...end);
+      if (a && b) nv.pan2Dxyzmm = [...a.map((p, i) => drag.pan[i] + b[i] - p), drag.pan[3]];
     }
   });
   const end = (event) => {
@@ -1050,31 +994,13 @@ function wire3DView() {
   };
   canvas.addEventListener("pointerup", end);
   canvas.addEventListener("lostpointercapture", end);
-  canvas.parentElement.addEventListener(
-    "wheel",
-    (event) => {
-      if (event.target !== canvas || !hasScene(nv3d)) return;
-      event.preventDefault();
-      event.stopPropagation();
-      if (event.deltaY) place3D(centre3D, nv3d.scene.volScaleMultiplier * (event.deltaY > 0 ? 1.1 : 1 / 1.1));
-    },
-    { capture: true, passive: false },
-  );
-}
-
-// Redraws only the slice view's label layer. NiiVue's updateGLVolume uploads every layer again,
-// the image included, which for a large CT takes seconds; refreshLayers -- internal to NiiVue,
-// but the version is pinned -- redoes the one layer.
-function refreshSliceLabels() {
-  const volume = state.volumes.seg2d;
-  if (!volume) return;
-  const layer = nv2d.volumes.indexOf(volume);
-  if (layer > 0 && typeof nv2d.refreshLayers === "function") {
-    nv2d.refreshLayers(volume, layer);
-    nv2d.drawScene();
-  } else {
-    nv2d.updateGLVolume();
-  }
+  if (!render) return;
+  canvas.addEventListener("wheel", (event) => {
+    if (!hasScene(nv)) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (event.deltaY) zoom3D(nv.scaleMultiplier * (event.deltaY > 0 ? 1.1 : 1 / 1.1));
+  }, { capture: true, passive: false });
 }
 
 // Hiding or recolouring labels. The list is updated at once and painted before the views,
@@ -1087,29 +1013,10 @@ function applyLabelColors() {
   nextFrame().then(() => {
     labelUpdatePending = false;
     if (state.volumes.seg2d) {
-      syncSliceMask();
-      state.volumes.seg2d.setColormapLabel(labelColormap());
-      refreshSliceLabels();
+      nv2d.setVolume(nv2d.volumes.indexOf(state.volumes.seg2d), { colormap: labelColormap() });
     }
     if (state.surfaces.size) updateSurfaces();
   });
-}
-
-// NiiVue outlines labels by voxel value, whatever the colour table says, so a hidden label
-// would keep its outline on the slices. The slice view's copy of the mask therefore has the
-// voxels of hidden labels set to 0, restored from segRef, which is never changed.
-function syncSliceMask() {
-  const source = state.volumes.segRef;
-  const target = state.volumes.seg2d;
-  if (!source || !target || source.img.length !== target.img.length) return;
-  const shown = new Uint8Array(Math.max(0, ...state.segments.map((s) => s.number)) + 1);
-  for (const segment of state.segments) shown[segment.number] = segmentShown(segment) ? 1 : 0;
-  const from = source.img;
-  const to = target.img;
-  for (let v = 0; v < from.length; v++) {
-    const number = from[v];
-    to[v] = number !== 0 && shown[number] === 1 ? number : 0;
-  }
 }
 
 function applyLayout() {
@@ -1143,7 +1050,7 @@ function shownExtent(segment) {
 
 // The centre of all labels' bounding boxes in world millimetres, or null.
 function labelsCentre() {
-  const volume = state.volumes.segRef;
+  const volume = state.volumes.seg2d;
   const extents = state.segments.map(shownExtent).filter(Boolean);
   if (!volume || !extents.length) return null;
   const box = [0, 1, 2].map((axis) => [
@@ -1159,42 +1066,25 @@ function hasScene(nv) {
 }
 
 function resetView() {
-  for (const nv of [nv2d, nv3d]) {
-    if (!hasScene(nv)) continue;
-    nv.scene.pan2Dxyzmm = [0, 0, 0, 1];
-    nv.scene.volScaleMultiplier = 1;
-    nv.scene.crosshairPos = [0.5, 0.5, 0.5];
-  }
   if (hasScene(nv3d)) {
-    nv3d.setRenderAzimuthElevation(INITIAL_AZIMUTH, INITIAL_ELEVATION);
-    place3D([0, 0, 0], 1); // after a draw, which measured the scene
+    nv3d.azimuth = INITIAL_AZIMUTH;
+    nv3d.elevation = INITIAL_ELEVATION;
+    nv3d.scaleMultiplier = 1;
+    nv3d.crosshairPos = [0.5, 0.5, 0.5];
+    nv3d.renderPivotMM = nv3d.getCrosshairPos();
   }
+  if (!hasScene(nv2d)) return;
+  nv2d.pan2Dxyzmm = [0, 0, 0, 1];
   // Land on the bones rather than on the middle of the scan, which may be empty.
   const centre = labelsCentre();
-  if (centre) {
-    moveCrosshair(centre);
-    return;
-  }
-  for (const nv of [nv2d, nv3d]) if (hasScene(nv)) nv.drawScene();
-  if (hasScene(nv2d)) nv2d.createOnLocationChange();
+  if (centre) nv2d.setCrosshairPos(centre);
+  else nv2d.crosshairPos = [0.5, 0.5, 0.5];
 }
 
 // World (RAS) millimetres of a voxel given in the file's own index order.
 function voxelToMM(volume, [i, j, k]) {
   const a = volume.hdr.affine;
   return [0, 1, 2].map((r) => a[r][0] * i + a[r][1] * j + a[r][2] * k + a[r][3]);
-}
-
-function moveCrosshair(mm) {
-  for (const nv of [nv2d, nv3d]) {
-    if (!hasScene(nv)) continue;
-    // True world coordinates, as NiiVue reports locations. Without the flag NiiVue maps through
-    // its axis-aligned stand-in for the volume, which misplaces the point in an oblique scan.
-    nv.scene.crosshairPos = nv.mm2frac(mm, 0, true);
-    nv.drawScene();
-  }
-  const reporter = hasScene(nv2d) ? nv2d : nv3d;
-  if (hasScene(reporter)) reporter.createOnLocationChange();
 }
 
 // A voxel of the segment near the middle of its bounding box: the middle of the box itself
@@ -1230,26 +1120,26 @@ function findVoxel(volume, segment) {
 }
 
 function focusSegment(segment) {
-  const volume = state.volumes.segRef;
+  const volume = state.volumes.seg2d;
   if (!volume) return;
   const voxel = findVoxel(volume, segment);
-  if (voxel) moveCrosshair(voxelToMM(volume, voxel));
+  if (voxel) nv2d.setCrosshairPos(voxelToMM(volume, voxel));
 }
 
-function valueAt(volume, mm) {
-  const [x, y, z] = volume.mm2vox([mm[0], mm[1], mm[2]]);
+function valueAt(volume, data) {
+  const { vox: [x, y, z], value } = data.values[nv2d.volumes.indexOf(volume)];
   const dims = volume.dimsRAS;
   if (x < 0 || y < 0 || z < 0 || x >= dims[1] || y >= dims[2] || z >= dims[3]) return null;
-  return volume.getValue(x, y, z);
+  return value;
 }
 
 function showLocation(data) {
   if (!state.handout || !data || !data.mm) return;
   const mm = data.mm;
-  const seg = state.volumes.segRef; // still holds the labels hidden from view
+  const seg = state.volumes.seg2d; // still holds the labels hidden from view
   let labelText = "";
   if (seg) {
-    const number = valueAt(seg, mm);
+    const number = valueAt(seg, data);
     if (number !== null) {
       const segment = state.byNumber.get(Math.round(number));
       labelText = segment ? segment.label : Math.round(number) === 0 ? "background" : `segment ${Math.round(number)}`;
@@ -1257,7 +1147,7 @@ function showLocation(data) {
   }
   let valueText = "";
   if (state.volumes.image) {
-    const value = valueAt(state.volumes.image, mm);
+    const value = valueAt(state.volumes.image, data);
     if (value !== null && Number.isFinite(value)) valueText = isCT() ? `${Math.round(value)} HU` : `value ${+value.toFixed(2)}`;
   }
   $("locLabel").textContent = labelText;
@@ -1332,7 +1222,7 @@ async function openAssignment(assignmentId) {
 }
 
 async function openScan(handout) {
-  clearViewers();
+  await clearViewers();
   state.handout = handout;
   state.segments = [...(handout.segments || [])].sort((a, b) => a.value - b.value);
   state.byNumber = new Map(state.segments.map((s) => [s.number, s]));
@@ -1377,7 +1267,7 @@ async function openScan(handout) {
     hideLoading();
     renderLabels(); // what was seen can now be judged
   } catch (error) {
-    clearViewers();
+    await clearViewers();
     const text =
       error instanceof RangeError
         ? "The browser ran out of memory. Close other tabs, or review this scan on a computer with more memory."
@@ -2024,7 +1914,7 @@ async function onExtend() {
 }
 
 async function finishScan(message) {
-  clearViewers();
+  await clearViewers();
   state.handout = null;
   state.segments = [];
   state.byNumber = new Map();
@@ -2095,9 +1985,7 @@ function wire() {
     opacityPending = true;
     requestAnimationFrame(() => {
       opacityPending = false;
-      if (!state.volumes.seg2d) return;
-      state.volumes.seg2d.opacity = prefs.opacity / 100;
-      refreshSliceLabels();
+      if (state.volumes.image && state.volumes.seg2d) nv2d.setVolume(1, { opacity: prefs.opacity / 100 });
     });
   });
   $("outlineBtn").addEventListener("click", () => {
@@ -2105,8 +1993,7 @@ function wire() {
     savePrefs();
     updateToolbar();
     if (nv2d && state.volumes.image && state.volumes.seg2d) {
-      nv2d.opts.atlasOutline = prefs.outline ? 1 : 0;
-      refreshSliceLabels();
+      nv2d.setAtlasOutline(prefs.outline ? 1 : 0, 1);
     }
   });
   $("windowPreset").addEventListener("change", applyWindow);
@@ -2114,7 +2001,7 @@ function wire() {
   $("plane").addEventListener("change", (event) => {
     prefs.plane = event.target.value;
     savePrefs();
-    if (nv2d) nv2d.setSliceType(PLANES[prefs.plane]);
+    if (nv2d) nv2d.sliceType = PLANES[prefs.plane];
   });
   $("colorsBtn").addEventListener("click", () => {
     prefs.distinctColors = !prefs.distinctColors;
