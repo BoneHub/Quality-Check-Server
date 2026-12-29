@@ -1319,16 +1319,16 @@ reviewer.submit(handout["assignment_id"], quality_check_confirmed=True, use_stor
 
 ### Updating NiiVue
 
-The review page draws with [NiiVue](https://github.com/niivue/niivue), vendored as one
-self-contained file in `qc_server/static/vendor/` (BSD-2-Clause; its license
-is next to it), so the page works on networks that cannot reach a CDN. To update it:
+The review page uses [NiiVue](https://github.com/niivue/mono) (BSD-2-Clause). Its WebGL2
+bundle and license live in `qc_server/static/vendor/` so the page works without a CDN.
+Only the update script needs [Bun](https://bun.sh/).
 
 ```bash
-python tools/update_niivue.py 0.69.0     # downloads, checks and unpacks that version
+python tools/update_niivue.py 1.0.0-rc.368
 ```
 
 Then point the import at the top of `static/review.js` at the new file, delete the old one, and
-run the tests. The page uses one NiiVue internal (`refreshLayers`), so check it after an update.
+run the tests. Check both views in a browser.
 
 ### Tests
 

@@ -12,7 +12,6 @@ import fnmatch
 import importlib.util
 import re
 import unittest
-import urllib.parse
 from pathlib import Path
 
 import numpy as np
@@ -77,7 +76,7 @@ class VendoredNiivueTests(unittest.TestCase):
         """The page is served from this server alone, so NiiVue must be one self-contained file."""
         code = (STATIC_DIR / niivue_import()).read_text(encoding="utf-8")
         self.assertIsNone(re.search(r'(?:^|[;}\n])\s*import\s*(?:[\w*{][^;]*?\bfrom\s*)?["\']', code))
-        self.assertRegex(code[-5000:], r"export\s*\{[^}]*\bNiivue\b")
+        self.assertRegex(code[-5000:], r"export\s*\{[^}]*\bNiiVue\b")
 
     def test_only_one_build_is_vendored(self):
         builds = sorted(path.name for path in (STATIC_DIR / "vendor").glob("niivue-*.js"))
@@ -99,7 +98,7 @@ class VendoredNiivueTests(unittest.TestCase):
 
 
 class UpdateScriptTests(unittest.TestCase):
-    """tools/update_niivue.py, without the network: how it unpacks NiiVue's bundle."""
+    """tools/update_niivue.py, without the network: how it checks NiiVue's bundle."""
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -107,20 +106,13 @@ class UpdateScriptTests(unittest.TestCase):
         cls.tool = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.tool)
 
-    def bundle(self, code: str) -> str:
-        return f'export const esm = "{urllib.parse.quote(code)}";'
-
-    def test_a_self_contained_bundle_is_decoded(self):
-        code = "var a=1;class Niivue{};export{Niivue,a};"
-        self.assertEqual(self.tool.decode_bundle(self.bundle(code)), code)
-
     def test_a_bundle_that_imports_is_refused(self):
         with self.assertRaises(SystemExit):
-            self.tool.decode_bundle(self.bundle('import{mat4}from"gl-matrix";class Niivue{};export{Niivue};'))
+            self.tool.check_bundle('import{mat4}from"gl-matrix";class NiiVue{};export{NiiVue};')
 
     def test_an_unexpected_layout_is_refused(self):
         with self.assertRaises(SystemExit):
-            self.tool.decode_bundle("export default {}")
+            self.tool.check_bundle("export default {}")
 
 
 class PageContractTests(unittest.TestCase):
